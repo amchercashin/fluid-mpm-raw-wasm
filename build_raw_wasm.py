@@ -57,8 +57,9 @@ def section(sec_id: int, payload: bytes) -> bytes:
 
 
 # --- Сырые опкоды W3C WebAssembly 1.0 ---
-I32 = 0x7F
-F32 = 0x7D
+I32  = 0x7F
+I64  = 0x7E
+F32  = 0x7D
 V128 = 0x7B
 VOID = 0x40
 
@@ -76,12 +77,16 @@ def ltee(i): return b"\x22" + uleb(i)
 def gget(i): return b"\x23" + uleb(i)
 def gset(i): return b"\x24" + uleb(i)
 
-def i32_load(off=0):  return b"\x28\x02" + uleb(off)
-def f32_load(off=0):  return b"\x2A\x02" + uleb(off)
-def i32_store(off=0): return b"\x36\x02" + uleb(off)
-def f32_store(off=0): return b"\x38\x02" + uleb(off)
+def i32_load(off=0):     return b"\x28\x02" + uleb(off)
+def i64_load(off=0):     return b"\x29\x03" + uleb(off)
+def f32_load(off=0):     return b"\x2A\x02" + uleb(off)
+def i32_store(off=0):    return b"\x36\x02" + uleb(off)
+def i64_store_a2(off=0): return b"\x37\x02" + uleb(off)
+def i64_store_a3(off=0): return b"\x37\x03" + uleb(off)
+def f32_store(off=0):    return b"\x38\x02" + uleb(off)
 
 def i32_const(n): return b"\x41" + sleb(n)
+def i64_const(n): return b"\x42" + sleb(n)
 def f32_const(x): return b"\x43" + f32_bytes(x)
 
 I32_EQZ   = b"\x45"
@@ -103,6 +108,10 @@ I32_XOR   = b"\x73"
 I32_SHL   = b"\x74"
 I32_SHR_U = b"\x76"
 
+I64_OR    = b"\x84"
+I64_SHL   = b"\x86"
+
+F32_ABS   = b"\x8B"
 F32_NEG   = b"\x8C"
 F32_SQRT  = b"\x91"
 F32_ADD   = b"\x92"
@@ -112,8 +121,9 @@ F32_DIV   = b"\x95"
 F32_MIN   = b"\x96"
 F32_MAX   = b"\x97"
 
-I32_TRUNC_F32_S = b"\xA8"
-F32_CONV_I32_S  = b"\xB2"
+I32_TRUNC_F32_S  = b"\xA8"
+I64_EXTEND_I32_U = b"\xAD"
+F32_CONV_I32_S   = b"\xB2"
 
 # --- Сырые опкоды W3C WebAssembly SIMD 128-bit (0xFD + uleb128) ---
 def simd(code: int) -> bytes:
@@ -141,7 +151,7 @@ I32X4_TRUNC_SAT_F32X4_S = simd(248)  # 0xF8 0x01
 
 
 # --- Карта линейной памяти (192 страницы = 12.0 МБ, всё выровнено на 64 КБ / 16 Б) ---
-ADDR_PAL  = 0x001000  # 256 * u32 (1 КБ в L1-кэше)
+ADDR_PAL  = 0x001000  # 256 * u64 (2 КБ в L1-кэше: пары [col, col] для мгновенного 2x2 рендера)
 ADDR_RGBA = 0x010000  # до 786 432 * u32 (3 МБ, HD-экран)
 
 # SoA массивы до 262 144 частиц (по 1 МБ каждый)
@@ -155,9 +165,10 @@ ADDR_C10  = 0x910000
 ADDR_C11  = 0xA10000
 
 # Гладкая MPM-сетка (до 32 768 ячеек, по 128 КБ на слой)
-ADDR_GM   = 0xB10000  # гладкая масса (плотность)
+ADDR_GM   = 0xB10000  # гладкая масса (для нормировки импульса)
 ADDR_GVX  = 0xB30000  # импульс / скорость X
 ADDR_GVY  = 0xB50000  # импульс / скорость Y
+ADDR_GD   = 0xB70000  # зеркальная плотность у стенок (1.000 ровно до самого края!)
 
 MEMORY_PAGES = 192  # 12.0 МБ
 
@@ -177,7 +188,7 @@ FN_SET_PALETTE = 1  # (style: i32) -> ()
 FN_INIT        = 2  # (nx, ny, rw, rh, n, fill_mode, style) -> ()
 FN_IMPULSE     = 3  # (cx, cy, rad, strength) -> ()
 FN_STEP_MPM    = 4  # (gx, gy, dt, stiff, visc, damp, tx, ty, tvx, tvy, trad, tactive) -> ()
-FN_RENDER      = 5  # () -> ()
+FN_RENDER      = 5  # (dot_mode: i32) -> ()
 
 
 def encode_func(locals_spec: list[tuple[int, int]], body_parts: list[bytes]) -> bytes:
@@ -200,7 +211,7 @@ def build_module() -> tuple[bytes, dict]:
         ftype([I32, I32, I32, I32, I32, I32, I32], []),                             # t2: init
         ftype([F32, F32, F32, F32], []),                                            # t3: impulse
         ftype([F32, F32, F32, F32, F32, F32, F32, F32, F32, F32, F32, I32], []),    # t4: step_mpm
-        ftype([], []),                                                              # t5: render
+        ftype([I32], []),                                                           # t5: render
     ]
     sec_type = section(0x01, vec(types))
     sec_func = section(0x03, vec([uleb(i) for i in range(6)]))
@@ -250,9 +261,9 @@ def build_module() -> tuple[bytes, dict]:
 
     # =========================================================================
     # FN 1: set_palette(style: i32)
-    # 256-цветная LUT-палитра скорости с sqrt-компенсацией (индексация по v^2 без sqrt!)
+    # 256-цветная LUT-палитра скорости (64-битные пары [col, col] для мгновенного 2x2 рендера)
     # =========================================================================
-    fn1 = encode_func([(1, I32), (5, F32)], [
+    fn1 = encode_func([(1, I32), (5, F32), (1, I64)], [
         lget(0), i32_const(3), I32_EQ,
         if_(I32), i32_const(-16447214),  # #120905 мёд/золото
         ELSE,
@@ -297,12 +308,13 @@ def build_module() -> tuple[bytes, dict]:
                 END,
             END,
 
-            lget(1), i32_const(2), I32_SHL,
+            lget(1), i32_const(3), I32_SHL,
             i32_const(-16777216),
             lget(6), clamp01(), f32_const(255.0), F32_MUL, I32_TRUNC_F32_S, i32_const(16), I32_SHL, I32_OR,
             lget(5), clamp01(), f32_const(255.0), F32_MUL, I32_TRUNC_F32_S, i32_const(8),  I32_SHL, I32_OR,
             lget(4), clamp01(), f32_const(255.0), F32_MUL, I32_TRUNC_F32_S, I32_OR,
-            i32_store(ADDR_PAL),
+            I64_EXTEND_I32_U, ltee(7), lget(7), i64_const(32), I64_SHL, I64_OR,
+            i64_store_a3(ADDR_PAL),
 
             lget(1), i32_const(1), I32_ADD, ltee(1),
             i32_const(256), I32_LT_S, br_if(0),
@@ -311,8 +323,8 @@ def build_module() -> tuple[bytes, dict]:
 
     # =========================================================================
     # FN 2: init(nx, ny, rw, rh, n_particles, fill_mode, style)
-    # Частицы живут в безопасной области [2.5 .. nx-2.5] x [2.5 .. ny-2.5],
-    # чтобы 3x3 B-сплайн (base + 0..2) всегда оставался строго внутри сетки!
+    # Строго симметричная внутренняя область [2.5 .. nx-3.5] x [2.5 .. ny-3.5]:
+    # левая стенка между узлами 2 и 3, правая ровно между nx-4 и nx-3!
     # params: 0=nx, 1=ny, 2=rw, 3=rh, 4=n, 5=fill_mode, 6=style
     # locals i32: 7=i, 8=off, 9=n4
     # locals f32: 10=fx, 11=fy, 12=iw, 13=ih, 14=r1, 15=r2
@@ -325,9 +337,9 @@ def build_module() -> tuple[bytes, dict]:
         lget(3), gset(G_RH),
         lget(6), call(FN_SET_PALETTE),
 
-        # Внутренняя ширина и высота контейнера: (nx - 5), (ny - 5)
-        lget(0), F32_CONV_I32_S, f32_const(5.0), F32_SUB, lset(12),
-        lget(1), F32_CONV_I32_S, f32_const(5.0), F32_SUB, lset(13),
+        # Внутренняя ширина и высота контейнера: (nx - 6), (ny - 6)
+        lget(0), F32_CONV_I32_S, f32_const(6.0), F32_SUB, lset(12),
+        lget(1), F32_CONV_I32_S, f32_const(6.0), F32_SUB, lset(13),
 
         # Равновесная плотность воды: N / (0.43 * iw * ih) — вода займёт ровно ~43% сосуда!
         lget(9), F32_CONV_I32_S,
@@ -343,9 +355,9 @@ def build_module() -> tuple[bytes, dict]:
 
             lget(5), i32_const(0), I32_EQ,
             if_(),
-                # 0: Прорыв дамбы (высокий левый столб 54% ширины x 79% высоты -> эффектная волна!)
-                f32_const(2.5), lget(14), lget(12), f32_const(0.54), F32_MUL, F32_MUL, F32_ADD, lset(10),
-                f32_const(2.5), lget(13), F32_ADD, lget(15), lget(13), f32_const(0.79), F32_MUL, F32_MUL, F32_SUB, lset(11),
+                # 0: Прорыв дамбы (66% ширины x 65% высоты = 42.9% объёма -> живая волна без захлопывания пузыря!)
+                f32_const(2.5), lget(14), lget(12), f32_const(0.66), F32_MUL, F32_MUL, F32_ADD, lset(10),
+                f32_const(2.5), lget(13), F32_ADD, lget(15), lget(13), f32_const(0.65), F32_MUL, F32_MUL, F32_SUB, lset(11),
             ELSE,
                 lget(5), i32_const(1), I32_EQ,
                 if_(),
@@ -355,7 +367,7 @@ def build_module() -> tuple[bytes, dict]:
                 ELSE,
                     # 2: Падающий блок сверху (сочный всплеск!)
                     f32_const(2.5), lget(12), f32_const(0.18), lget(14), f32_const(0.64), F32_MUL, F32_ADD, F32_MUL, F32_ADD, lset(10),
-                    f32_const(2.5), lget(13), f32_const(0.06), lget(15), f32_const(0.66), F32_MUL, F32_ADD, F32_MUL, F32_ADD, lset(11),
+                    f32_const(2.5), lget(13), f32_const(0.06), lget(15), f32_const(0.67), F32_MUL, F32_ADD, F32_MUL, F32_ADD, lset(11),
                 END,
             END,
 
@@ -375,21 +387,22 @@ def build_module() -> tuple[bytes, dict]:
     ])
 
     # =========================================================================
-    # FN 3: impulse(cx, cy, rad, strength) — SIMD волновой удар / тряска (4 частицы/такт)
+    # FN 3: impulse(cx, cy, rad, strength) — SIMD волновой толчок (без центрифужной дыры!)
     # =========================================================================
-    fn3 = encode_func([(2, I32), (6, V128)], [
+    fn3 = encode_func([(2, I32), (7, V128)], [
         gget(G_N), i32_const(2), I32_SHL, lset(5),
         lget(0), F32X4_SPLAT, lset(6),
         lget(1), F32X4_SPLAT, lset(7),
-        lget(3), f32_const(0.025), F32_MUL, F32X4_SPLAT, lset(8),
-        lget(3), f32_const(-0.90), F32_MUL, F32X4_SPLAT, lset(9),
+        lget(3), f32_const(0.010), F32_MUL, F32X4_SPLAT, lset(8),
+        lget(3), f32_const(-0.52), F32_MUL, F32X4_SPLAT, lset(9),
+        lget(3), f32_const(0.62),  F32_MUL, F32X4_SPLAT, lset(12),
 
         i32_const(0), lset(4),
         loop(),
             lget(4), v128_load(ADDR_PX), lget(6), F32X4_SUB, lset(10),
             lget(4), v128_load(ADDR_PY), lget(7), F32X4_SUB, lset(11),
-            lget(4), lget(4), v128_load(ADDR_PVX), lget(11), lget(8), F32X4_MUL, F32X4_ADD, v128_store(ADDR_PVX),
-            lget(4), lget(4), v128_load(ADDR_PVY), lget(9), lget(10), lget(8), F32X4_MUL, F32X4_SUB, F32X4_ADD, v128_store(ADDR_PVY),
+            lget(4), lget(4), v128_load(ADDR_PVX), lget(12), lget(11), lget(8), F32X4_MUL, F32X4_ADD, F32X4_ADD, v128_store(ADDR_PVX),
+            lget(4), lget(4), v128_load(ADDR_PVY), lget(9),  lget(10), lget(8), F32X4_MUL, F32X4_SUB, F32X4_ADD, v128_store(ADDR_PVY),
 
             lget(4), i32_const(16), I32_ADD, ltee(4),
             lget(5), I32_LT_S, br_if(0),
@@ -485,7 +498,7 @@ def build_module() -> tuple[bytes, dict]:
             for rx, wx_loc in [(0, 34), (1, 35), (2, 36)]:
                 off_add = rx * 4
                 parts.append(b"".join([
-                    lget(row_loc), f32_load(ADDR_GM + off_add),
+                    lget(row_loc), f32_load(ADDR_GD + off_add),
                     lget(wx_loc), lget(wy_loc), F32_MUL, F32_MUL, F32_ADD,
                 ]))
         parts.append(lset(54))  # dens
@@ -553,9 +566,9 @@ def build_module() -> tuple[bytes, dict]:
 
         f32_const(1.0), gget(G_REST_DENS), F32_DIV, lset(59),    # inv_rest
         f32_const(-4.0), lget(2), F32_MUL, lset(60),             # -4 * dt (множитель MLS-MPM!)
-        f32_const(2.05), lset(61),                               # min_pos
-        lget(12), F32_CONV_I32_S, f32_const(2.05), F32_SUB, lset(62),  # max_x
-        lget(13), F32_CONV_I32_S, f32_const(2.05), F32_SUB, lset(63),  # max_y
+        f32_const(2.5), lset(61),                                # min_pos (ровно между узлами 2 и 3)
+        lget(12), F32_CONV_I32_S, f32_const(3.5), F32_SUB, lset(62),  # max_x (ровно между nx-4 и nx-3)
+        lget(13), F32_CONV_I32_S, f32_const(3.5), F32_SUB, lset(63),  # max_y (ровно между ny-4 и ny-3)
         lget(10), lget(10), F32_MUL, lset(64),                   # trad^2
 
         # 1) SIMD-обнуление сетки (16 байт/такт)
@@ -581,7 +594,53 @@ def build_module() -> tuple[bytes, dict]:
             lget(15), I32_LT_S, br_if(0),
         END,
 
-        # 3) P2G Pass 2: давление воды (Tait EOS) + тензор вязкости Навье-Стокса + APIC -> ADDR_GVX/GVY
+        # 2b) Зеркальная плотность у стенок ADDR_GD: убирает дефицит массы на границах и в углах
+        # (1/6 + 5/6 = 1.000 ровно до самого края -> ноль чёрных щелей вдоль стенок и дна!)
+        i32_const(0), lset(25),
+        loop(),
+            lget(25), lget(25), v128_load(ADDR_GM), v128_store(ADDR_GD),
+            lget(25), i32_const(16), I32_ADD, ltee(25),
+            lget(14), I32_LT_S, br_if(0),
+        END,
+        # Зеркалирование X-стенок (узлы 2<->3 и nx-4<->nx-3) по всем строкам
+        i32_const(0), lset(24),
+        i32_const(0), lset(25),
+        loop(),
+            lget(25), f32_load(ADDR_GD + 8), lget(25), f32_load(ADDR_GD + 12), F32_ADD, lset(65),
+            lget(25), lget(65), f32_store(ADDR_GD + 8),
+            lget(25), lget(65), f32_store(ADDR_GD + 12),
+
+            lget(25), lget(22), I32_ADD, i32_const(16), I32_SUB, ltee(19),
+            f32_load(ADDR_GD), lget(19), f32_load(ADDR_GD + 4), F32_ADD, lset(65),
+            lget(19), lget(65), f32_store(ADDR_GD),
+            lget(19), lget(65), f32_store(ADDR_GD + 4),
+
+            lget(25), lget(22), I32_ADD, lset(25),
+            lget(24), i32_const(1), I32_ADD, ltee(24),
+            lget(13), I32_LT_S, br_if(0),
+        END,
+        # Зеркалирование Y-стенок (строки 2<->3 и ny-4<->ny-3) по всем столбцам
+        lget(22), i32_const(2), I32_MUL, lset(19),
+        lget(22), i32_const(3), I32_MUL, lset(20),
+        lget(14), lget(22), i32_const(4), I32_MUL, I32_SUB, lset(21),
+        lget(14), lget(22), i32_const(3), I32_MUL, I32_SUB, lset(17),
+        i32_const(0), lset(25),
+        loop(),
+            lget(19), lget(25), I32_ADD, ltee(18), f32_load(ADDR_GD),
+            lget(20), lget(25), I32_ADD, ltee(23), f32_load(ADDR_GD), F32_ADD, lset(65),
+            lget(18), lget(65), f32_store(ADDR_GD),
+            lget(23), lget(65), f32_store(ADDR_GD),
+
+            lget(21), lget(25), I32_ADD, ltee(18), f32_load(ADDR_GD),
+            lget(17), lget(25), I32_ADD, ltee(23), f32_load(ADDR_GD), F32_ADD, lset(65),
+            lget(18), lget(65), f32_store(ADDR_GD),
+            lget(23), lget(65), f32_store(ADDR_GD),
+
+            lget(25), i32_const(4), I32_ADD, ltee(25),
+            lget(22), I32_LT_S, br_if(0),
+        END,
+
+        # 3) P2G Pass 2: несжимаемое давление EOS + объёмное гашение ряби + вязкость Навье-Стокса + APIC
         i32_const(0), lset(16),
         loop(),
             lget(16), f32_load(ADDR_PX),  lset(28),
@@ -595,29 +654,27 @@ def build_module() -> tuple[bytes, dict]:
 
             compute_bspline_weights(),
             compute_dpos(),
-            gather_density_3x3(),  # dens (54)
+            gather_density_3x3(),  # dens (54) из зеркального ADDR_GD
 
-            # Tait EOS: r = dens / rest_dens; press = max(-0.04, stiff * (r^3 - 1.0))
-            # (слабое отрицательное давление -0.04 = естественное поверхностное натяжение капель,
-            #  а r^3 даёт чёткую упругую несжимаемость без чёрных дырок!)
-            lget(54), lget(59), F32_MUL, ltee(65),
-            lget(65), F32_MUL, lget(65), F32_MUL,  # r^3
-            f32_const(1.0), F32_SUB, lget(3), F32_MUL,
-            f32_const(-0.04), F32_MAX, f32_const(45.0), F32_MIN,
-            # eq_term = +4 * dt * vol * press (т.к. Cauchy stress = -p*I, а -4*dt*stress = +4*dt*p!)
+            # Уравнение состояния с ровной скоростью звука (СТРОГО press >= 0 -> 0% tensile instability):
+            # dr = max(0, dens / rest_dens - 1.0); press = min(80, stiff * dr * (1.0 + 0.5 * dr))
+            lget(54), lget(59), F32_MUL, f32_const(1.0), F32_SUB, f32_const(0.0), F32_MAX, ltee(65),
+            lget(3), F32_MUL,
+            f32_const(1.0), lget(65), f32_const(0.5), F32_MUL, F32_ADD, F32_MUL,
+            f32_const(80.0), F32_MIN,
+            # p_term = +4 * dt * vol * press
             lget(60), F32_NEG, F32_MUL,
-            gget(G_REST_DENS), lget(54), gget(G_REST_DENS), f32_const(0.35), F32_MUL, F32_MAX, F32_DIV, F32_MUL,
-            lset(55),  # p_term > 0 при сжатии -> отталкивает соседние узлы наружу!
+            gget(G_REST_DENS), lget(54), gget(G_REST_DENS), f32_const(0.40), F32_MUL, F32_MAX, F32_DIV, F32_MUL,
+            lset(55),
 
-            # Тензор напряжений MLS-MPM: affine = (-4*dt*vol*stress) + C
-            # stress_visc = -visc * (C + C^T) -> в affine входит как (+4*dt*visc)*(C + C^T) с отрицательным знаком (гасит сдвиг!)
-            # => a00 = c00 + p_term + (-4*dt*visc)*(2*c00)
-            #    a11 = c11 + p_term + (-4*dt*visc)*(2*c11)
-            #    a01 = c01 + (-4*dt*visc)*(c01 + c10)
-            #    a10 = c10 + (-4*dt*visc)*(c01 + c10)
-            lget(60), lget(4), F32_MUL, lset(65),  # -4 * dt * visc (отрицательный -> гасит градиент скорости!)
-            lget(46), lget(55), F32_ADD, lget(65), lget(46), lget(46), F32_ADD, F32_MUL, F32_ADD, lset(50),  # a00
-            lget(49), lget(55), F32_ADD, lget(65), lget(49), lget(49), F32_ADD, F32_MUL, F32_ADD, lset(53),  # a11
+            # Объёмное гашение дивергенции bulk = -0.22 * (c00 + c11):
+            # гасит акустические стоячие волны и полосы, но на 0% трогает вихри (у вихря c00 + c11 = 0!)
+            lget(46), lget(49), F32_ADD, f32_const(-0.22), F32_MUL, lset(56),
+
+            # Тензор напряжений MLS-MPM + сдвиговая вязкость Навье-Стокса + APIC:
+            lget(60), lget(4), F32_MUL, lset(65),  # -4 * dt * visc
+            lget(46), lget(55), F32_ADD, lget(56), F32_ADD, lget(65), lget(46), lget(46), F32_ADD, F32_MUL, F32_ADD, lset(50),  # a00
+            lget(49), lget(55), F32_ADD, lget(56), F32_ADD, lget(65), lget(49), lget(49), F32_ADD, F32_MUL, F32_ADD, lset(53),  # a11
             lget(65), lget(47), lget(48), F32_ADD, F32_MUL, lset(65),  # shear_visc
             lget(47), lget(65), F32_ADD, lset(51),  # a01
             lget(48), lget(65), F32_ADD, lset(52),  # a10
@@ -653,18 +710,18 @@ def build_module() -> tuple[bytes, dict]:
                     END,
 
                     # Защита от сверхзвуковых скоростей (CFL-стабильность даже при сильной тряске!)
-                    lget(57), f32_const(4.5), F32_MIN, f32_const(-4.5), F32_MAX, lset(57),
-                    lget(58), f32_const(4.5), F32_MIN, f32_const(-4.5), F32_MAX, lset(58),
+                    lget(57), f32_const(3.4), F32_MIN, f32_const(-3.4), F32_MAX, lset(57),
+                    lget(58), f32_const(3.4), F32_MIN, f32_const(-3.4), F32_MAX, lset(58),
 
-                    # Гладкие стенки контейнера (free-slip: обнуляем только входящую нормальную компоненту!)
+                    # Реалистичные стенки сосуда (непроницаемость + лёгкое трение о стекло 0.88):
                     lget(23), i32_const(2), I32_LE_S, lget(57), f32_const(0.0), F32_LT, I32_AND,
-                    if_(), f32_const(0.0), lset(57), END,
+                    if_(), f32_const(0.0), lset(57), lget(58), f32_const(0.88), F32_MUL, lset(58), END,
                     lget(23), lget(26), I32_GE_S, lget(57), f32_const(0.0), F32_GT, I32_AND,
-                    if_(), f32_const(0.0), lset(57), END,
+                    if_(), f32_const(0.0), lset(57), lget(58), f32_const(0.88), F32_MUL, lset(58), END,
                     lget(24), i32_const(2), I32_LE_S, lget(58), f32_const(0.0), F32_LT, I32_AND,
-                    if_(), f32_const(0.0), lset(58), END,
+                    if_(), f32_const(0.0), lset(58), lget(57), f32_const(0.88), F32_MUL, lset(57), END,
                     lget(24), lget(27), I32_GE_S, lget(58), f32_const(0.0), F32_GT, I32_AND,
-                    if_(), f32_const(0.0), lset(58), END,
+                    if_(), f32_const(0.0), lset(58), lget(57), f32_const(0.88), F32_MUL, lset(57), END,
 
                     lget(25), lget(57), f32_store(ADDR_GVX),
                     lget(25), lget(58), f32_store(ADDR_GVY),
@@ -676,7 +733,14 @@ def build_module() -> tuple[bytes, dict]:
             lget(13), I32_LT_S, br_if(0),
         END,
 
-        # 5) G2P 3x3: восстановление скорости, аффинной матрицы C = 4*B (вихри!) и шаг позиции
+        # 5) G2P 3x3: восстановление скорости, аффинной матрицы C = 2.95*B и шаг позиции
+        # Предрасчёт коэффициента турбулентного подсеточного перемешивания (убирает нитевидные швы схлопывания волн!):
+        # При высокой вязкости (мёд) и в покое (|v|≈0) = 0; в быстрой волне мягко размывает складки как настоящая турбулентность!
+        lget(2), f32_const(0.36), F32_MUL,
+        f32_const(1.0), lget(4), f32_const(2.5), F32_MUL, F32_SUB, f32_const(0.0), F32_MAX,
+        F32_MUL, lset(59),  # jitter_k (переиспользуем свободный local 59)
+        call(FN_RAND), lset(25),  # быстрый LCG-генератор в регистре 25
+
         i32_const(0), lset(16),
         loop(),
             lget(16), f32_load(ADDR_PX), lset(28),
@@ -686,21 +750,28 @@ def build_module() -> tuple[bytes, dict]:
             compute_dpos(),
             g2p_3x3(),
 
-            # Демпфирование + шаг позиции (x += vx * dt, y += vy * dt)
-            lget(30), lget(5), F32_MUL, ltee(30),
-            lget(2), F32_MUL, lget(28), F32_ADD, lget(61), F32_MAX, lget(62), F32_MIN, lset(28),
-            lget(31), lget(5), F32_MUL, ltee(31),
-            lget(2), F32_MUL, lget(29), F32_ADD, lget(61), F32_MAX, lget(63), F32_MIN, lset(29),
+            # Демпфирование скорости + быстрый LCG-шум для турбулентного залечивания микротрещин (0 в покое!)
+            lget(30), lget(5), F32_MUL, lset(30),
+            lget(31), lget(5), F32_MUL, lset(31),
 
-            # Запись частицы + C = 4 * B (с мягким ограничением |C| для абсолютной стабильности!)
+            lget(30), F32_ABS, lget(31), F32_ABS, F32_ADD, lget(59), F32_MUL, f32_const(0.065), F32_MIN, lset(56),  # amp
+            lget(25), i32_const(1664525), I32_MUL, i32_const(1013904223), I32_ADD, ltee(25),
+            i32_const(16), I32_SHR_U, i32_const(255), I32_AND, F32_CONV_I32_S, f32_const(1.0 / 127.5), F32_MUL, f32_const(1.0), F32_SUB, lget(56), F32_MUL, lset(65),  # jx
+            lget(25), i32_const(24), I32_SHR_U, i32_const(255), I32_AND, F32_CONV_I32_S, f32_const(1.0 / 127.5), F32_MUL, f32_const(1.0), F32_SUB, lget(56), F32_MUL, lset(56),  # jy
+
+            # Шаг позиции (x += vx * dt + jx, y += vy * dt + jy)
+            lget(28), lget(30), lget(2), F32_MUL, F32_ADD, lget(65), F32_ADD, lget(61), F32_MAX, lget(62), F32_MIN, lset(28),
+            lget(29), lget(31), lget(2), F32_MUL, F32_ADD, lget(56), F32_ADD, lget(61), F32_MAX, lget(63), F32_MIN, lset(29),
+
+            # Запись частицы + C = 2.95 * B (74% APIC / 26% PIC -> живые вихри без центрифужных кавитационных дыр!)
             lget(16), lget(28), f32_store(ADDR_PX),
             lget(16), lget(29), f32_store(ADDR_PY),
             lget(16), lget(30), f32_store(ADDR_PVX),
             lget(16), lget(31), f32_store(ADDR_PVY),
-            lget(16), lget(46), f32_const(4.0), F32_MUL, f32_const(3.0), F32_MIN, f32_const(-3.0), F32_MAX, f32_store(ADDR_C00),
-            lget(16), lget(47), f32_const(4.0), F32_MUL, f32_const(3.0), F32_MIN, f32_const(-3.0), F32_MAX, f32_store(ADDR_C01),
-            lget(16), lget(48), f32_const(4.0), F32_MUL, f32_const(3.0), F32_MIN, f32_const(-3.0), F32_MAX, f32_store(ADDR_C10),
-            lget(16), lget(49), f32_const(4.0), F32_MUL, f32_const(3.0), F32_MIN, f32_const(-3.0), F32_MAX, f32_store(ADDR_C11),
+            lget(16), lget(46), f32_const(2.95), F32_MUL, f32_const(2.2), F32_MIN, f32_const(-2.2), F32_MAX, f32_store(ADDR_C00),
+            lget(16), lget(47), f32_const(2.95), F32_MUL, f32_const(2.2), F32_MIN, f32_const(-2.2), F32_MAX, f32_store(ADDR_C01),
+            lget(16), lget(48), f32_const(2.95), F32_MUL, f32_const(2.2), F32_MIN, f32_const(-2.2), F32_MAX, f32_store(ADDR_C10),
+            lget(16), lget(49), f32_const(2.95), F32_MUL, f32_const(2.2), F32_MIN, f32_const(-2.2), F32_MAX, f32_store(ADDR_C11),
 
             lget(16), i32_const(4), I32_ADD, ltee(16),
             lget(15), I32_LT_S, br_if(0),
@@ -708,67 +779,86 @@ def build_module() -> tuple[bytes, dict]:
     ])
 
     # =========================================================================
-    # FN 5: render() — Сверхбыстрый 128-бит SIMD-рендер честных HD-точек!
+    # FN 5: render(dot_mode: i32) — 128-бит SIMD-рендер честных HD-частиц
+    # dot_mode=0 -> 1x1 пикс, dot_mode=1 -> чёткая 2x2 микроточка (два 64-бит store!)
     # =========================================================================
-    fn5 = encode_func([(3, I32), (14, V128)], [
-        gget(G_RW), gget(G_RH), I32_MUL, i32_const(2), I32_SHL, lset(1),
-        gget(G_N), i32_const(2), I32_SHL, lset(2),
-        gget(G_BG_U32), I32X4_SPLAT, lset(3),
+    dot2_lanes = []
+    dot1_lanes = []
+    for k in range(4):
+        dot2_lanes.append(b"".join([
+            lget(17), i32x4_extract(k), ltee(5),
+            lget(18), i32x4_extract(k), i64_load(ADDR_PAL), ltee(6),
+            i64_store_a2(ADDR_RGBA),
+            lget(5), lget(4), I32_ADD, lget(6), i64_store_a2(ADDR_RGBA),
+        ]))
+        dot1_lanes.append(b"".join([
+            lget(17), i32x4_extract(k),
+            lget(18), i32x4_extract(k), i32_load(ADDR_PAL),
+            i32_store(ADDR_RGBA),
+        ]))
+
+    fn5 = encode_func([(5, I32), (1, I64), (14, V128)], [
+        gget(G_RW), gget(G_RH), I32_MUL, i32_const(2), I32_SHL, lset(2),
+        gget(G_N), i32_const(2), I32_SHL, lset(3),
+        gget(G_RW), i32_const(2), I32_SHL, lset(4),
+        gget(G_BG_U32), I32X4_SPLAT, lset(7),
 
         # 1) SIMD-очистка экрана фоном
-        i32_const(0), lset(0),
+        i32_const(0), lset(1),
         loop(),
-            lget(0), lget(3), v128_store(ADDR_RGBA),
-            lget(0), i32_const(16), I32_ADD, ltee(0),
-            lget(1), I32_LT_S, br_if(0),
+            lget(1), lget(7), v128_store(ADDR_RGBA),
+            lget(1), i32_const(16), I32_ADD, ltee(1),
+            lget(2), I32_LT_S, br_if(0),
         END,
 
-        # Масштаб из [2.05 .. nx-2.05] x [2.05 .. ny-2.05] в [0 .. rw-1] x [0 .. rh-1]
-        f32_const(2.05), F32X4_SPLAT, lset(4),
-        gget(G_RW), i32_const(1), I32_SUB, F32_CONV_I32_S,
-        gget(G_NX), F32_CONV_I32_S, f32_const(4.10), F32_SUB, F32_DIV, F32X4_SPLAT, lset(5),
-        gget(G_RH), i32_const(1), I32_SUB, F32_CONV_I32_S,
-        gget(G_NY), F32_CONV_I32_S, f32_const(4.10), F32_SUB, F32_DIV, F32X4_SPLAT, lset(6),
-        v128_const_zero(), lset(7),
-        gget(G_RW), i32_const(1), I32_SUB, I32X4_SPLAT, lset(8),
-        gget(G_RH), i32_const(1), I32_SUB, I32X4_SPLAT, lset(9),
-        gget(G_RW), I32X4_SPLAT, lset(10),
+        # Масштаб из [2.68 .. nx-3.68] x [2.68 .. ny-3.68] вплотную к краям экрана [0 .. max_px] x [0 .. max_py]
+        f32_const(2.68), F32X4_SPLAT, lset(8),
+        gget(G_RW), lget(0), if_(I32), i32_const(2), ELSE, i32_const(1), END, I32_SUB, ltee(5),
+        I32X4_SPLAT, lset(12),
+        lget(5), F32_CONV_I32_S, gget(G_NX), F32_CONV_I32_S, f32_const(6.36), F32_SUB, F32_DIV, F32X4_SPLAT, lset(9),
 
-        # k_v2 для скоростей MLS-MPM (обычные скорости 0..2.2 клетки/единицу времени -> 255 / 2.1^2 ≈ 58)
-        f32_const(64.0), F32X4_SPLAT, lset(11),
-        f32_const(255.0), F32X4_SPLAT, lset(12),
+        gget(G_RH), lget(0), if_(I32), i32_const(2), ELSE, i32_const(1), END, I32_SUB, ltee(5),
+        I32X4_SPLAT, lset(13),
+        lget(5), F32_CONV_I32_S, gget(G_NY), F32_CONV_I32_S, f32_const(6.36), F32_SUB, F32_DIV, F32X4_SPLAT, lset(10),
+
+        v128_const_zero(), lset(11),
+        gget(G_RW), I32X4_SPLAT, lset(14),
+        f32_const(42.0), F32X4_SPLAT, lset(15),
+        f32_const(255.0), F32X4_SPLAT, lset(16),
 
         # 2) SIMD-рендер по 4 частицы за такт!
-        i32_const(0), lset(0),
+        i32_const(0), lset(1),
         loop(),
-            lget(0), v128_load(ADDR_PX), lget(4), F32X4_SUB, lget(5), F32X4_MUL,
-            I32X4_TRUNC_SAT_F32X4_S, lget(7), I32X4_MAX_S, lget(8), I32X4_MIN_S,
-            lget(0), v128_load(ADDR_PY), lget(4), F32X4_SUB, lget(6), F32X4_MUL,
-            I32X4_TRUNC_SAT_F32X4_S, lget(7), I32X4_MAX_S, lget(9), I32X4_MIN_S,
-            lget(10), I32X4_MUL, I32X4_ADD, i32_const(2), I32X4_SHL, lset(13),
+            lget(1), v128_load(ADDR_PX), lget(8), F32X4_SUB, lget(9), F32X4_MUL,
+            I32X4_TRUNC_SAT_F32X4_S, lget(11), I32X4_MAX_S, lget(12), I32X4_MIN_S,
+            lget(1), v128_load(ADDR_PY), lget(8), F32X4_SUB, lget(10), F32X4_MUL,
+            I32X4_TRUNC_SAT_F32X4_S, lget(11), I32X4_MAX_S, lget(13), I32X4_MIN_S,
+            lget(14), I32X4_MUL, I32X4_ADD, i32_const(2), I32X4_SHL, lset(17),
 
-            lget(0), v128_load(ADDR_PVX), ltee(15), lget(15), F32X4_MUL,
-            lget(0), v128_load(ADDR_PVY), ltee(16), lget(16), F32X4_MUL, F32X4_ADD,
-            lget(11), F32X4_MUL, lget(12), F32X4_MIN,
-            I32X4_TRUNC_SAT_F32X4_S, i32_const(2), I32X4_SHL, lset(14),
+            lget(1), v128_load(ADDR_PVX), ltee(19), lget(19), F32X4_MUL,
+            lget(1), v128_load(ADDR_PVY), ltee(20), lget(20), F32X4_MUL, F32X4_ADD,
+            lget(15), F32X4_MUL, lget(16), F32X4_MIN,
+            I32X4_TRUNC_SAT_F32X4_S, i32_const(3), I32X4_SHL, lset(18),
 
-            lget(13), i32x4_extract(0), lget(14), i32x4_extract(0), i32_load(ADDR_PAL), i32_store(ADDR_RGBA),
-            lget(13), i32x4_extract(1), lget(14), i32x4_extract(1), i32_load(ADDR_PAL), i32_store(ADDR_RGBA),
-            lget(13), i32x4_extract(2), lget(14), i32x4_extract(2), i32_load(ADDR_PAL), i32_store(ADDR_RGBA),
-            lget(13), i32x4_extract(3), lget(14), i32x4_extract(3), i32_load(ADDR_PAL), i32_store(ADDR_RGBA),
+            lget(0),
+            if_(),
+                b"".join(dot2_lanes),
+            ELSE,
+                b"".join(dot1_lanes),
+            END,
 
-            lget(0), i32_const(16), I32_ADD, ltee(0),
-            lget(2), I32_LT_S, br_if(0),
+            lget(1), i32_const(16), I32_ADD, ltee(1),
+            lget(3), I32_LT_S, br_if(0),
         END,
     ])
 
     funcs_info = [
         ("rand()", fn0, "Xorshift32 PRNG без импортов"),
-        ("set_palette(style)", fn1, "256-цветная L1-палитра скорости (sqrt-компенсация)"),
+        ("set_palette(style)", fn1, "256-цветная 64-бит L1-палитра скорости (sqrt-компенсация)"),
         ("init(nx,ny,rw,rh,n,m,s)", fn2, "Спавн до 262 144 частиц и расчёт равновесной плотности"),
         ("impulse(cx,cy,r,str)", fn3, "SIMD-волновой удар при тряске (4 частицы/такт)"),
-        ("step(...)", fn4, "2D MLS-MPM: 3×3 B-сплайн + Tait EOS + вязкость + вихри APIC"),
-        ("render()", fn5, "128-бит SIMD-рендер честных HD-частиц (без sqrt)"),
+        ("step(...)", fn4, "2D MLS-MPM: 3×3 B-сплайн + зеркальные стенки + EOS + вихри APIC"),
+        ("render(dot_mode)", fn5, "128-бит SIMD-рендер честных HD-частиц (1×1 / 2×2 без sqrt)"),
     ]
     sec_code = section(0x0A, vec([f[1] for f in funcs_info]))
 

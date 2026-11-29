@@ -300,9 +300,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <h2 class="sheet-title">2D MLS-MPM · __WASM_SIZE__ байт чистого WASM SIMD</h2>
         <p class="sheet-desc">
           Ноль компиляторов, ноль C/Rust/Swift, ноль импортов. Внутри этих __WASM_SIZE__ байт:
-          квадратичный B-сплайн <code>3×3</code> (убирает сетку математически), уравнение состояния воды
-          <strong>Tait EOS</strong> (убирает чёрные дыры), тензор вязкости Навье–Стокса, аффинные вихри
-          <strong>APIC</strong> и 128-бит SIMD-рендер честных HD-частиц (<code>0xFD</code>).
+          квадратичный B-сплайн <code>3×3</code> (убирает сетку математически), зеркальная плотность
+          у стенок и строго положительное уравнение состояния <strong>EOS</strong> (убирает чёрные дыры и разрывы),
+          тензор вязкости Навье–Стокса, вихри <strong>APIC</strong> и 128-бит SIMD-рендер честных HD-частиц (<code>0xFD</code>).
         </p>
       </div>
       <button class="pill" id="btn-close-hex">Закрыть</button>
@@ -368,10 +368,10 @@ async function loadRawWasm() {
 // Перевод ползунка "Текучесть" (0..100) в физические параметры MLS-MPM (вязкость Навье-Стокса + жёсткость + демпфирование)
 function fluidityToMPM(fVal) {
   const f = fVal / 100;
-  // Вязкость тензора напряжений: 0.0 (сверхтекучая ртуть) -> 0.85 (густой мёд, строго CFL-устойчиво при dt=0.18!)
-  const visc  = 0.86 * Math.pow(1.0 - f, 1.75);
-  const damp  = 0.986 + 0.0138 * Math.pow(f, 0.55); // 0.986 (мёд) -> 0.9998 (ртуть)
-  const stiff = 1.45 + 1.15 * f;                    // 1.45 -> 2.60 (упругая несжимаемость)
+  // Сдвиговая вязкость: 0.0 (сверхтекучая ртуть) -> 0.68 (густой мёд)
+  const visc  = 0.68 * Math.pow(1.0 - f, 1.75);
+  const damp  = 0.988 + 0.0110 * Math.pow(f, 0.55);
+  const stiff = 16.0 + 10.0 * f;  // высокая несжимаемость с ровной скоростью звука (без кавитации и провалов!)
   let tag = "Мёд";
   if (f > 0.94) tag = "Сверхтекуч.";
   else if (f > 0.78) tag = "Вода";
@@ -483,14 +483,14 @@ function fluidityToMPM(fVal) {
     if (isTouchDevice && vw > vh) { const t = vw; vw = vh; vh = t; }
     const aspect = vw / vh;
 
-    // Сетка MPM масштабируется с числом частиц (50k -> 9.2k, 100k -> 12.4k, 150k -> 14.8k, 200k -> 16.5k ячеек)
-    const cellTargets = [9200, 12400, 14800, 16500];
-    const targetCells = cellTargets[particleIdx] || 12400;
+    // Кэш-дружелюбная сетка MPM (3x3 B-сплайн гладкий даже на компактной сетке, ~35 частиц/ячейку -> ноль пустот!)
+    const cellTargets = [5500, 6800, 8100, 9200];
+    const targetCells = cellTargets[particleIdx] || 6800;
     let gy = Math.round(Math.sqrt(targetCells / aspect));
     let gx = Math.round(gy * aspect);
-    gx = Math.max(56, Math.min(188, gx));
-    gy = Math.max(56, Math.min(188, gy));
-    while (gx * gy > 31000) { gx -= 4; gy -= 4; }
+    gx = Math.max(48, Math.min(168, gx));
+    gy = Math.max(48, Math.min(168, gy));
+    while (gx * gy > 28000) { gx -= 4; gy -= 4; }
 
     // HD-экран до ~580k пикс (3 МБ буфер = до 786k пикс)
     const targetPx = isTouchDevice ? 510000 : 600000;
@@ -536,8 +536,8 @@ function fluidityToMPM(fVal) {
       v = (cy - r.top) / r.height;
     }
     return {
-      x: 2.05 + u * (nx - 4.10),
-      y: 2.05 + v * (ny - 4.10),
+      x: 2.68 + u * (nx - 6.36),
+      y: 2.68 + v * (ny - 6.36),
     };
   }
 
@@ -595,7 +595,7 @@ function fluidityToMPM(fVal) {
       const now = performance.now();
       if (mag > 14.5 && now - lastShakeBurst > 280) {
         lastShakeBurst = now;
-        impulse(nx * 0.5, ny * 0.5, -1, 1.55);
+        impulse(nx * 0.5, ny * 0.5, -1, 1.25);
         if (navigator.vibrate) navigator.vibrate(14);
       }
     }
@@ -665,7 +665,7 @@ function fluidityToMPM(fVal) {
   if (!isTouchDevice) {
     btnTilt.textContent = "Волна!";
     btnTilt.removeEventListener("click", enableTilt);
-    btnTilt.addEventListener("click", () => impulse(nx * 0.5, ny * 0.55, -1, 1.9));
+    btnTilt.addEventListener("click", () => impulse(nx * 0.5, ny * 0.55, -1, 1.45));
   }
 
   // --- Кнопки ---
@@ -688,7 +688,7 @@ function fluidityToMPM(fVal) {
   });
 
   document.getElementById("btn-shake").addEventListener("click", () => {
-    impulse(nx * 0.5, ny * 0.55, -1, 1.9);
+    impulse(nx * 0.5, ny * 0.55, -1, 1.45);
     if (navigator.vibrate) navigator.vibrate(18);
   });
 
@@ -714,7 +714,7 @@ function fluidityToMPM(fVal) {
   });
 
   window.addEventListener("keydown", (e) => {
-    if (e.code === "Space") { e.preventDefault(); impulse(nx * 0.5, ny * 0.55, -1, 1.9); }
+    if (e.code === "Space") { e.preventDefault(); impulse(nx * 0.5, ny * 0.55, -1, 1.45); }
     else if (e.code === "ArrowDown")  { manualGravIdx = 0; btnGravDir.textContent = MANUAL_GRAV[0].label; }
     else if (e.code === "ArrowRight") { manualGravIdx = 1; btnGravDir.textContent = MANUAL_GRAV[1].label; }
     else if (e.code === "ArrowLeft")  { manualGravIdx = 2; btnGravDir.textContent = MANUAL_GRAV[2].label; }
@@ -842,21 +842,21 @@ function fluidityToMPM(fVal) {
 
     let gx, gy;
     if (tiltEnabled) {
-      gx = ((sensorGx + shakeBoostX) / 9.81) * 0.34 * st.gravMul;
-      gy = ((sensorGy + shakeBoostY) / 9.81) * 0.34 * st.gravMul;
+      gx = ((sensorGx + shakeBoostX) / 9.81) * 0.30 * st.gravMul;
+      gy = ((sensorGy + shakeBoostY) / 9.81) * 0.30 * st.gravMul;
       shakeBoostX *= 0.80;
       shakeBoostY *= 0.80;
     } else {
       const mg = MANUAL_GRAV[manualGravIdx];
-      gx = mg.gx * 0.34 * st.gravMul;
-      gy = mg.gy * 0.34 * st.gravMul;
+      gx = mg.gx * 0.30 * st.gravMul;
+      gy = mg.gy * 0.30 * st.gravMul;
     }
-    gx = Math.max(-1.15, Math.min(1.15, gx));
-    gy = Math.max(-1.15, Math.min(1.15, gy));
+    gx = Math.max(-1.05, Math.min(1.05, gx));
+    gy = Math.max(-1.05, Math.min(1.05, gy));
 
     const gm = Math.hypot(gx, gy);
-    const dxDot = gm > 0.01 ? (gx / Math.max(0.34, gm)) * 7 : 0;
-    const dyDot = gm > 0.01 ? (gy / Math.max(0.34, gm)) * 7 : 0;
+    const dxDot = gm > 0.01 ? (gx / Math.max(0.30, gm)) * 7 : 0;
+    const dyDot = gm > 0.01 ? (gy / Math.max(0.30, gm)) * 7 : 0;
     gDot.style.transform = `translate(calc(-50% + ${dxDot.toFixed(1)}px), calc(-50% + ${dyDot.toFixed(1)}px))`;
 
     if (pointer.active && now - pointer.lastT > 40) {
@@ -864,10 +864,10 @@ function fluidityToMPM(fVal) {
       pointer.vy *= 0.72;
     }
 
-    const touchRadius = Math.max(7.5, Math.min(nx, ny) * 0.13);
-    // На 120 Гц достаточно 1 субшага за кадр (в сумме те же 120 субшагов/сек!), на 60 Гц — 2 субшага!
+    const touchRadius = Math.max(6.5, Math.min(nx, ny) * 0.14);
+    // 2 подшага на 60 Гц (или 1 на 120 Гц) при subDt <= 0.11 -> ровная скорость звука и 100+ FPS!
     const subSteps = rawDt < 0.011 ? 1 : 2;
-    const subDt = Math.min(0.20, (0.36 * frameScale) / subSteps);
+    const subDt = Math.min(0.11, (0.21 * frameScale) / subSteps);
     const subDamp = Math.pow(ph.damp, frameScale / subSteps);
 
     const t0 = performance.now();
@@ -878,7 +878,7 @@ function fluidityToMPM(fVal) {
         pointer.active ? 1 : 0
       );
     }
-    render();
+    render(1);
     wasmMsSum += performance.now() - t0;
 
     ctx.putImageData(imgData, 0, 0);

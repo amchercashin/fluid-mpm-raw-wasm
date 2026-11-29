@@ -10,88 +10,88 @@
     {
       "name": "Type",
       "start": 8,
-      "end": 54,
-      "size": 46,
+      "end": 55,
+      "size": 47,
       "desc": "Сигнатуры 6 функций"
     },
     {
       "name": "Function",
-      "start": 54,
-      "end": 63,
+      "start": 55,
+      "end": 64,
       "size": 9,
       "desc": "Привязка 6 функций к сигнатурам"
     },
     {
       "name": "Memory",
-      "start": 63,
-      "end": 69,
+      "start": 64,
+      "end": 70,
       "size": 6,
       "desc": "Линейная память: 192 страницы (12.0 МБ, SoA + APIC C-матрицы)"
     },
     {
       "name": "Global",
-      "start": 69,
-      "end": 128,
+      "start": 70,
+      "end": 129,
       "size": 59,
       "desc": "8 регистров состояния"
     },
     {
       "name": "Export",
-      "start": 128,
-      "end": 187,
+      "start": 129,
+      "end": 188,
       "size": 59,
       "desc": "Экспорт memory, set_palette, init, impulse, step, render"
     },
     {
       "name": "Code",
-      "start": 187,
-      "end": 5087,
-      "size": 4900,
+      "start": 188,
+      "end": 5789,
+      "size": 5601,
       "desc": "Чистый машинный код MLS-MPM (WASM 1.0 + SIMD 128-bit)"
     }
   ],
   "functions": [
     {
       "name": "rand()",
-      "start": 191,
-      "end": 234,
+      "start": 192,
+      "end": 235,
       "size": 43,
       "desc": "Xorshift32 PRNG без импортов"
     },
     {
       "name": "set_palette(style)",
-      "start": 234,
-      "end": 655,
-      "size": 421,
-      "desc": "256-цветная L1-палитра скорости (sqrt-компенсация)"
+      "start": 235,
+      "end": 667,
+      "size": 432,
+      "desc": "256-цветная 64-бит L1-палитра скорости (sqrt-компенсация)"
     },
     {
       "name": "init(nx,ny,rw,rh,n,m,s)",
-      "start": 655,
-      "end": 1035,
+      "start": 667,
+      "end": 1047,
       "size": 380,
       "desc": "Спавн до 262 144 частиц и расчёт равновесной плотности"
     },
     {
       "name": "impulse(cx,cy,r,str)",
-      "start": 1035,
-      "end": 1198,
-      "size": 163,
+      "start": 1047,
+      "end": 1227,
+      "size": 180,
       "desc": "SIMD-волновой удар при тряске (4 частицы/такт)"
     },
     {
       "name": "step(...)",
-      "start": 1198,
-      "end": 4687,
-      "size": 3489,
-      "desc": "2D MLS-MPM: 3×3 B-сплайн + Tait EOS + вязкость + вихри APIC"
+      "start": 1227,
+      "end": 5220,
+      "size": 3993,
+      "desc": "2D MLS-MPM: 3×3 B-сплайн + зеркальные стенки + EOS + вихри APIC"
     },
     {
-      "name": "render()",
-      "start": 4687,
-      "end": 5087,
-      "size": 400,
-      "desc": "128-бит SIMD-рендер честных HD-частиц (без sqrt)"
+      "name": "render(dot_mode)",
+      "start": 5220,
+      "end": 5789,
+      "size": 569,
+      "desc": "128-бит SIMD-рендер честных HD-частиц (1×1 / 2×2 без sqrt)"
     }
   ]
 }
