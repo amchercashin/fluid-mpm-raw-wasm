@@ -1,0 +1,9 @@
+{
+  "name": "MLS-MPM Вода · WASM SIMD",
+  "short_name": "MPM Вода",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#040810",
+  "theme_color": "#040810"
+}

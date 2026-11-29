@@ -1,0 +1,97 @@
+{
+  "sections": [
+    {
+      "name": "Header",
+      "start": 0,
+      "end": 8,
+      "size": 8,
+      "desc": "Магическое число \\0asm и версия 1"
+    },
+    {
+      "name": "Type",
+      "start": 8,
+      "end": 54,
+      "size": 46,
+      "desc": "Сигнатуры 6 функций"
+    },
+    {
+      "name": "Function",
+      "start": 54,
+      "end": 63,
+      "size": 9,
+      "desc": "Привязка 6 функций к сигнатурам"
+    },
+    {
+      "name": "Memory",
+      "start": 63,
+      "end": 69,
+      "size": 6,
+      "desc": "Линейная память: 192 страницы (12.0 МБ, SoA + APIC C-матрицы)"
+    },
+    {
+      "name": "Global",
+      "start": 69,
+      "end": 128,
+      "size": 59,
+      "desc": "8 регистров состояния"
+    },
+    {
+      "name": "Export",
+      "start": 128,
+      "end": 187,
+      "size": 59,
+      "desc": "Экспорт memory, set_palette, init, impulse, step, render"
+    },
+    {
+      "name": "Code",
+      "start": 187,
+      "end": 5087,
+      "size": 4900,
+      "desc": "Чистый машинный код MLS-MPM (WASM 1.0 + SIMD 128-bit)"
+    }
+  ],
+  "functions": [
+    {
+      "name": "rand()",
+      "start": 191,
+      "end": 234,
+      "size": 43,
+      "desc": "Xorshift32 PRNG без импортов"
+    },
+    {
+      "name": "set_palette(style)",
+      "start": 234,
+      "end": 655,
+      "size": 421,
+      "desc": "256-цветная L1-палитра скорости (sqrt-компенсация)"
+    },
+    {
+      "name": "init(nx,ny,rw,rh,n,m,s)",
+      "start": 655,
+      "end": 1035,
+      "size": 380,
+      "desc": "Спавн до 262 144 частиц и расчёт равновесной плотности"
+    },
+    {
+      "name": "impulse(cx,cy,r,str)",
+      "start": 1035,
+      "end": 1198,
+      "size": 163,
+      "desc": "SIMD-волновой удар при тряске (4 частицы/такт)"
+    },
+    {
+      "name": "step(...)",
+      "start": 1198,
+      "end": 4687,
+      "size": 3489,
+      "desc": "2D MLS-MPM: 3×3 B-сплайн + Tait EOS + вязкость + вихри APIC"
+    },
+    {
+      "name": "render()",
+      "start": 4687,
+      "end": 5087,
+      "size": 400,
+      "desc": "128-бит SIMD-рендер честных HD-частиц (без sqrt)"
+    }
+  ]
+}
